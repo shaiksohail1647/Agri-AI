@@ -1,5 +1,6 @@
-import fs from "node:fs/promises";
-import path from "node:path";
+import { randomUUID } from "node:crypto";
+
+import { supabase } from "./supabase";
 
 export type DailyScanRecord = {
   id: string;
@@ -24,16 +25,19 @@ export type DailyScanRecord = {
   analysis: Record<string, unknown>;
 };
 
-function safeUserId(userId: string) { return userId.replace(/[^a-zA-Z0-9_-]/g, "_"); }
-function scansDir() { return path.join(process.cwd(), "data", "daily-scans"); }
-function imagesDir(userId: string) { return path.join(process.cwd(), "public", "uploads", safeUserId(userId)); }
-async function ensureStorage(userId: string) { await fs.mkdir(scansDir(), { recursive: true }); await fs.mkdir(imagesDir(userId), { recursive: true }); }
-function metadataPath(userId: string) { return path.join(scansDir(), `${safeUserId(userId)}.json`); }
-
 function dateKeyFor(iso: string, timezone = "UTC") {
   try {
-    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(iso));
-    const map = Object.fromEntries(parts.map(p => [p.type, p.value]));
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date(iso));
+
+    const map = Object.fromEntries(
+      parts.map((p) => [p.type, p.value]),
+    );
+
     return `${map.year}-${map.month}-${map.day}`;
   } catch {
     return new Date(iso).toISOString().slice(0, 10);
@@ -41,25 +45,76 @@ function dateKeyFor(iso: string, timezone = "UTC") {
 }
 
 function dayDifference(a: string, b: string) {
-  const ms = Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`);
+  const ms =
+    Date.parse(`${a}T00:00:00Z`) -
+    Date.parse(`${b}T00:00:00Z`);
+
   return Math.round(ms / 86400000);
 }
 
 function normalizeRecord(record: any): DailyScanRecord {
   const timezone = record.timezone || "UTC";
-  const capturedAt = record.capturedAt || new Date().toISOString();
-  const dateKey = record.dateKey || dateKeyFor(capturedAt, timezone);
-  return { ...record, capturedAt, dateKey, timezone };
+  const capturedAt =
+    record.capturedAt || new Date().toISOString();
+
+  const dateKey =
+    record.dateKey ||
+    dateKeyFor(capturedAt, timezone);
+
+  return {
+    ...record,
+    capturedAt,
+    dateKey,
+    timezone,
+  };
 }
 
-export async function readDailyScans(userId: string): Promise<DailyScanRecord[]> {
-  await ensureStorage(userId);
-  try {
-    const raw = await fs.readFile(metadataPath(userId), "utf8");
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map(normalizeRecord).sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
-  } catch { return []; }
+function mapDatabaseRow(row: any): DailyScanRecord {
+  return normalizeRecord({
+    id: row.id,
+    userId: row.user_id,
+    dayNumber: row.day_number,
+    capturedAt: row.captured_at,
+    dateKey: row.date_key,
+    farmStartDate: row.farm_start_date || undefined,
+    timezone: row.timezone || "UTC",
+    imageFile: row.image_file,
+    crop: row.crop || undefined,
+    notes: row.notes || undefined,
+    location:
+      row.latitude !== null && row.longitude !== null
+        ? {
+            latitude: row.latitude,
+            longitude: row.longitude,
+            city: row.city || undefined,
+            district: row.district || undefined,
+            state: row.state || undefined,
+            country: row.country || undefined,
+            displayName: row.display_name || undefined,
+          }
+        : undefined,
+    analysis: row.analysis || {},
+  });
+}
+
+export async function readDailyScans(
+  userId: string,
+): Promise<DailyScanRecord[]> {
+  const { data, error } = await supabase
+    .from("daily_scans")
+    .select("*")
+    .eq("user_id", userId)
+    .order("captured_at", {
+      ascending: true,
+    });
+
+  if (error) {
+    throw new Error(
+      `Unable to read daily scans: ${error.message}`,
+    );
+  }
+
+  return (data || []).map(mapDatabaseRow);
 }
 
 type DailyScanInput = {
@@ -72,29 +127,140 @@ type DailyScanInput = {
   analysis: Record<string, unknown>;
 };
 
-export async function saveDailyScan(userId: string, file: File, record: DailyScanInput) {
+export async function saveDailyScan(
+  userId: string,
+  file: File,
+  record: DailyScanInput,
+) {
   const scans = await readDailyScans(userId);
-  await ensureStorage(userId);
 
   const timezone = record.timezone || "UTC";
-  const capturedAt = record.capturedAt || new Date().toISOString();
-  const dateKey = dateKeyFor(capturedAt, timezone);
 
-  // Day numbers come from the actual calendar date, never from upload count.
-  // If the farmer started a journal on a known date, that date is Day 1.
-  const existingStart = scans.find(s => s.farmStartDate)?.farmStartDate;
-  const firstDate = record.farmStartDate || existingStart ||
-    (scans.length ? scans.map(s => normalizeRecord(s)).sort((a,b) => a.dateKey.localeCompare(b.dateKey))[0].dateKey : dateKey);
-  const dayNumber = Math.max(1, dayDifference(dateKey, firstDate) + 1);
+  const capturedAt =
+    record.capturedAt ||
+    new Date().toISOString();
 
-  const extension = (file.name.split(".").pop() || "jpg").replace(/[^a-zA-Z0-9]/g, "").toLowerCase() || "jpg";
-  const filename = `obs-${dateKey}-${Date.now()}.${extension}`;
-  const fullPath = path.join(imagesDir(userId), filename);
-  await fs.writeFile(fullPath, Buffer.from(await file.arrayBuffer()));
+  const dateKey = dateKeyFor(
+    capturedAt,
+    timezone,
+  );
 
-  const saved: DailyScanRecord = {
+  // Day numbers come from the calendar date,
+  // not the number of uploaded scans.
+  const existingStart = scans.find(
+    (s) => s.farmStartDate,
+  )?.farmStartDate;
+
+  const firstDate =
+    record.farmStartDate ||
+    existingStart ||
+    (scans.length
+      ? [...scans]
+          .map((s) => normalizeRecord(s))
+          .sort((a, b) =>
+            a.dateKey.localeCompare(b.dateKey),
+          )[0].dateKey
+      : dateKey);
+
+  const dayNumber = Math.max(
+    1,
+    dayDifference(dateKey, firstDate) + 1,
+  );
+
+  const extension =
+    (
+      file.name.split(".").pop() || "jpg"
+    )
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .toLowerCase() || "jpg";
+
+  const filename =
+    `obs-${dateKey}-${Date.now()}.${extension}`;
+
+  /*
+   * Store the image in Supabase Storage.
+   */
+  const storagePath =
+    `${userId}/${filename}`;
+
+  const fileBuffer = Buffer.from(
+    await file.arrayBuffer(),
+  );
+
+  const { error: uploadError } =
+    await supabase.storage
+      .from("crop-images")
+      .upload(storagePath, fileBuffer, {
+        contentType:
+          file.type || "image/jpeg",
+        upsert: false,
+      });
+
+  if (uploadError) {
+    throw new Error(
+      `Unable to upload crop image: ${uploadError.message}`,
+    );
+  }
+
+  const id =
+    `${userId}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+
+  const location = record.location;
+
+  const { error: insertError } =
+    await supabase
+      .from("daily_scans")
+      .insert({
+        id,
+        user_id: userId,
+        day_number: dayNumber,
+        captured_at: capturedAt,
+        date_key: dateKey,
+        farm_start_date: firstDate,
+        timezone,
+        image_file: filename,
+        crop: record.crop || null,
+        notes: record.notes || null,
+
+        latitude:
+          location?.latitude ?? null,
+
+        longitude:
+          location?.longitude ?? null,
+
+        city:
+          location?.city || null,
+
+        district:
+          location?.district || null,
+
+        state:
+          location?.state || null,
+
+        country:
+          location?.country || null,
+
+        display_name:
+          location?.displayName || null,
+
+        analysis: record.analysis || {},
+      });
+
+  if (insertError) {
+    // If database insertion fails after the image upload,
+    // remove the uploaded image so we don't leave an orphan.
+    await supabase.storage
+      .from("crop-images")
+      .remove([storagePath]);
+
+    throw new Error(
+      `Unable to save daily scan: ${insertError.message}`,
+    );
+  }
+
+  return {
     ...record,
-    id: `${userId}-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,
+    id,
     userId,
     dayNumber,
     capturedAt,
@@ -102,14 +268,15 @@ export async function saveDailyScan(userId: string, file: File, record: DailySca
     timezone,
     farmStartDate: firstDate,
     imageFile: filename,
-  };
-
-  scans.push(saved);
-  scans.sort((a,b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
-  await fs.writeFile(metadataPath(userId), JSON.stringify(scans, null, 2), "utf8");
-  return saved;
+  } satisfies DailyScanRecord;
 }
 
-export async function getDailyScanImagePath(userId: string, filename: string) {
-  return path.join(imagesDir(userId), path.basename(filename));
+/**
+ * Returns the Supabase Storage path for a scan image.
+ */
+export function getDailyScanImagePath(
+  userId: string,
+  filename: string,
+) {
+  return `${userId}/${filename}`;
 }
